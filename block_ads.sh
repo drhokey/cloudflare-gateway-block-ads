@@ -41,7 +41,7 @@ curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors "https://small.oisd.nl/" | 
     grep -vE '[.-]$' | \
     grep -vE '\.\.' | \
     grep -vE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | \
-    sort -u > adguard_domains.txt || silent_error "Failed to download the domains list"
+    sort -u > adguard_domains.txt || error "Failed to download the domains list"
 
 echo "Clean domains remaining: $(wc -l < adguard_domains.txt)"
 
@@ -49,7 +49,6 @@ echo "Clean domains remaining: $(wc -l < adguard_domains.txt)"
 [[ -s adguard_domains.txt ]] || error "The domains list is empty after processing"
 
 # Check if the file has changed
-git diff --exit-code adguard_domains.txt > /dev/null && silent_error "The domains list has not changed"
 
 # Calculate the number of lines in the file
 total_lines=$(wc -l < adguard_domains.txt)
@@ -176,58 +175,80 @@ for file in "${chunked_lists[@]}"; do
     # Increment list counter
     list_counter=$((list_counter + 1))
 done
-# Create the JSON data dynamically
-json_data='{
-    "name": "'${PREFIX}'",
-    "conditions": [
-        {
-            "type":"traffic",
-            "expression":{
-                '"$conditions"'
-            }
-        }
-    ],
-    "action":"block",
-    "enabled":true,
-    "description":"",
-    "rule_settings":{
-        "block_page_enabled":false,
-        "block_reason":"",
-        "biso_admin_controls": {
-            "dcp":false,
-            "dcr":false,
-            "dd":false,
-            "dk":false,
-            "dp":false,
-            "du":false
-        },
-        "add_headers":{},
-        "ip_categories":false,
-        "override_host":"",
-        "override_ips":null,
-        "l4override":null,
-        "check_session":null
-    },
-    "filters":["dns"]
-}'
+# Find existing DNS policy
+policy_id=$(echo "$current_policies" | jq -r \
+    --arg name "$PREFIX" \
+    '.result[] | select(.name == $name) | .id' | head -n 1)
 
-[[ -z "${policy_id}" || "${policy_id}" == "null" ]] &&
-{
-    # Create the policy
+# Build DNS traffic expression
+traffic=""
+
+for list_id in "${used_list_ids[@]}"; do
+    [[ -n "$list_id" && "$list_id" != "null" ]] \
+        || error "Invalid list ID"
+
+    clause="any(dns.domains[*] in \$$list_id)"
+
+    if [[ -n "$traffic" ]]; then
+        traffic+=" or "
+    fi
+
+    traffic+="$clause"
+done
+
+[[ -n "$traffic" ]] || error "Empty DNS policy"
+
+# Generate JSON payload
+json_data=$(jq -n \
+    --arg name "$PREFIX" \
+    --arg traffic "$traffic" \
+    '{
+        name: $name,
+        description: "RGR8 OISD DNS AdBlock",
+        action: "block",
+        enabled: true,
+        filters: ["dns"],
+        traffic: $traffic
+    }') || error "Failed to generate policy JSON"
+
+# Select API endpoint and method
+api_url="https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/gateway/rules"
+
+if [[ -z "$policy_id" || "$policy_id" == "null" ]]; then
+    method="POST"
     echo "Creating policy..."
-    curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors -X POST "https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/gateway/rules" \
-        -H "Authorization: Bearer ${API_TOKEN}" \
-        -H "Content-Type: application/json" \
-        --data "$json_data" > /dev/null || error "Failed to create policy"
-} ||
-{
-    # Update the policy
+else
+    method="PUT"
+    api_url+="/${policy_id}"
     echo "Updating policy ${policy_id}..."
-    curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors -X PUT "https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/gateway/rules/${policy_id}" \
-        -H "Authorization: Bearer ${API_TOKEN}" \
-        -H "Content-Type: application/json" \
-        --data "$json_data" > /dev/null || error "Failed to update policy"
-}
+
+    precedence=$(echo "$current_policies" | jq \
+        --arg id "$policy_id" \
+        '.result[] | select(.id == $id) | .precedence')
+
+    json_data=$(echo "$json_data" | jq \
+        --argjson precedence "$precedence" \
+        '. + {precedence: $precedence}') \
+        || error "Failed to set policy precedence"
+fi
+
+# Send request to Cloudflare
+response=$(curl --silent --show-error \
+    --fail-with-body \
+    --connect-timeout 15 \
+    --max-time 90 \
+    -X "$method" "$api_url" \
+    -H "Authorization: Bearer ${API_TOKEN}" \
+    -H "Content-Type: application/json" \
+    --data "$json_data") || {
+        echo "Cloudflare response: $response"
+        error "Failed to create or update DNS policy"
+    }
+
+echo "$response" | jq -e '.success == true' > /dev/null \
+    || error "Cloudflare rejected DNS policy"
+
+echo "DNS policy successfully configured"
 
 # Delete excess lists in $excess_list_ids
 for list_id in "${excess_list_ids[@]}"; do
@@ -238,8 +259,20 @@ for list_id in "${excess_list_ids[@]}"; do
 done
 
 # Add, commit and push the file
-git config --global user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
-git config --global user.name "$(gh api /users/${GITHUB_ACTOR} | jq .name -r)"
-git add adguard_domains.txt || error "Failed to add the domains list to repo"
-git commit -m "Update domains list" --author=. || error "Failed to commit the domains list to repo"
-git push origin main || error "Failed to push the domains list to repo"
+git config user.name "github-actions[bot]"
+git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+git add adguard_domains.txt \
+    || error "Failed to add domains list"
+
+if git diff --cached --quiet; then
+    echo "No changes to commit"
+else
+    git commit -m "Update domains list" \
+        || error "Failed to commit domains list"
+
+    git push origin main \
+        || error "Failed to push domains list"
+fi
+
+echo "RGR8 Cloudflare AdBlock completed successfully"
