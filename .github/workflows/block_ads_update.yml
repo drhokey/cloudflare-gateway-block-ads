@@ -1,21 +1,39 @@
-name: Block ads update
+name: RGR8 Cloudflare AdBlock
 
 on:
   workflow_dispatch:
+    inputs:
+      test_failure:
+        description: "Test Telegram error notification"
+        required: false
+        default: false
+        type: boolean
+
   schedule:
-    - cron: '0 * * * *'
-  push:
-    branches:
-      - '**'
+    - cron: '0 6,18 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rgr8-adblock
+  cancel-in-progress: false
 
 jobs:
   block_ads_update:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Run the script
+      - name: Simulate failure
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_failure }}
+        run: |
+          echo "Testing Telegram notification"
+          exit 1
+
+      - name: Update Cloudflare blocklists
         env:
           API_TOKEN: ${{ secrets.CLOUDFLARE_TOKEN }}
           ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -26,13 +44,18 @@ jobs:
 
       - name: Send Telegram notification on failure
         if: failure()
-        uses: appleboy/telegram-action@master
-        with:
-          to: ${{ secrets.TELEGRAM_TO }}
-          token: ${{ secrets.TELEGRAM_TOKEN }}
-          message: |
-            🚨
-            Все поломалось!
-            О нет!
-            Cloudflare AdBlock не работает!
-            Скрипт не смог обновить списки!
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_TO }}
+        run: |
+          MSG="Помилка оновлення Cloudflare AdBlock
+          Репозиторій: ${GITHUB_REPOSITORY}
+          Гілка: ${GITHUB_REF_NAME}
+          Час: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
+          Лог: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          curl --fail --silent --show-error \
+            --output /dev/null \
+            -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TG_CHAT_ID}" \
+            --data-urlencode "text=${MSG}"
