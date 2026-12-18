@@ -23,8 +23,8 @@ function silent_error() {
 }
 
 # Download and parse AdGuard DNS filter for DOMAINS safely
-echo "Downloading AdGuard list for domains..."
-curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt" | \
+echo "Downloading OISD Small list for domains..."
+curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors "https://small.oisd.nl/" | \
     tr -d '\r' | \
     grep -vE '^[[:space:]]*[!#@]' | \
     sed 's/\$.*//g' | \
